@@ -11,16 +11,25 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
         with: { distribution: 'temurin', java-version: '21' }
-      - name: Compile, test (14 tests) & benchmark
+      - name: Compile, test (38 tests: Gateway + LogiKV + Fusion) & benchmark
         run: |
           mkdir -p build/classes build/test-classes
           javac -encoding UTF-8 --release 21 -d build/classes $(find src -name '*.java')
           jar --create --file nanogate.jar --main-class com.yunmmal.nanogate.Main -C build/classes .
           javac -encoding UTF-8 --release 21 -cp build/classes -d build/test-classes $(find tests -name '*.java')
           java -cp build/classes:build/test-classes com.yunmmal.nanogate.tests.NanoGateTests
-          java -jar nanogate.jar benchmark --requests 2000 --concurrency 16
+          java -cp build/classes:build/test-classes com.yunmmal.nanogate.tests.LogiKvTests
+          java -jar nanogate.jar benchmark --requests 2000 --concurrency 16 --kv-ops 15000
+      - name: Package Release Bundle
+        run: |
+          TAG="${GITHUB_REF_NAME:-dev}"
+          tar -czf "NanoGate-${TAG}.tar.gz" nanogate.jar nanogate.conf nanogate-demo.bat nanogate-kv-shell.bat build.ps1 build.bat README.md LICENSE
       - uses: actions/upload-artifact@v4
-        with: { name: nanogate-jar, path: nanogate.jar }
+        with: { name: nanogate-bundle, path: NanoGate-*.tar.gz }
       - if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
-        with: { files: nanogate.jar, generate_release_notes: true }
+        with:
+          files: |
+            nanogate.jar
+            NanoGate-*.tar.gz
+          generate_release_notes: true

@@ -10,13 +10,18 @@ import java.util.List;
 import java.util.Locale;
 
 /**
- * Declarative routing & policy config with zero-downtime hot-reload support.
+ * Declarative routing, resilience & embedded LogiKV cache/RESP2 config with zero-downtime hot-reload.
  * Format (nanogate.conf):
  *   strategy = SMOOTH_WEIGHTED_RR | LEAST_CONNECTIONS | IP_HASH
  *   rate.capacity = 200
  *   rate.refill = 100
  *   cb.failures = 3
  *   cb.cooldown_ms = 5000
+ *   retries = 2
+ *   cache.enabled = true
+ *   cache.ttl_ms = 15000
+ *   kv.dir = nanogate-data
+ *   kv.resp_port = 6379
  *   route = /api | node1=127.0.0.1:9001:5,node2=127.0.0.1:9002:3,node3=127.0.0.1:9003:2
  */
 public final class GatewayConfig {
@@ -28,6 +33,10 @@ public final class GatewayConfig {
     public final int cbFailureThreshold;
     public final long cbCooldownMs;
     public final int maxRetries;
+    public final boolean cacheEnabled;
+    public final long cacheTtlMs;
+    public final String kvDataDir;
+    public final int kvRespPort;
     public final List<RouteRule> routes;
 
     public GatewayConfig(
@@ -38,14 +47,33 @@ public final class GatewayConfig {
             long cbCooldownMs,
             int maxRetries,
             List<RouteRule> routes) {
+        this(strategy, rateCapacity, rateRefillPerSec, cbFailureThreshold, cbCooldownMs, maxRetries,
+                false, 0, "nanogate-data", 0, routes);
+    }
+
+    public GatewayConfig(
+            LoadBalancer.Strategy strategy,
+            double rateCapacity,
+            double rateRefillPerSec,
+            int cbFailureThreshold,
+            long cbCooldownMs,
+            int maxRetries,
+            boolean cacheEnabled,
+            long cacheTtlMs,
+            String kvDataDir,
+            int kvRespPort,
+            List<RouteRule> routes) {
         this.strategy = strategy;
         this.rateCapacity = rateCapacity;
         this.rateRefillPerSec = rateRefillPerSec;
         this.cbFailureThreshold = cbFailureThreshold;
         this.cbCooldownMs = cbCooldownMs;
         this.maxRetries = maxRetries;
+        this.cacheEnabled = cacheEnabled;
+        this.cacheTtlMs = Math.max(0, cacheTtlMs);
+        this.kvDataDir = (kvDataDir == null || kvDataDir.isBlank()) ? "nanogate-data" : kvDataDir.trim();
+        this.kvRespPort = Math.max(0, kvRespPort);
         List<RouteRule> sorted = new ArrayList<>(routes);
-        // Longest prefix wins
         sorted.sort(Comparator.comparingInt((RouteRule r) -> r.pathPrefix().length()).reversed());
         this.routes = sorted;
     }
@@ -75,6 +103,10 @@ public final class GatewayConfig {
         int cbFail = 3;
         long cbCool = 5000;
         int retries = 2;
+        boolean cacheEnabled = false;
+        long cacheTtlMs = 15000;
+        String kvDir = "nanogate-data";
+        int kvRespPort = 0;
         List<String> rawRoutes = new ArrayList<>();
 
         for (String rawLine : text.replace("\r\n", "\n").split("\n")) {
@@ -92,6 +124,10 @@ public final class GatewayConfig {
                 case "cb.failures" -> cbFail = Integer.parseInt(v);
                 case "cb.cooldown_ms" -> cbCool = Long.parseLong(v);
                 case "retries" -> retries = Integer.parseInt(v);
+                case "cache.enabled" -> cacheEnabled = Boolean.parseBoolean(v);
+                case "cache.ttl_ms" -> cacheTtlMs = Long.parseLong(v);
+                case "kv.dir" -> kvDir = v;
+                case "kv.resp_port" -> kvRespPort = Integer.parseInt(v);
                 case "route" -> rawRoutes.add(v);
             }
         }
@@ -127,6 +163,7 @@ public final class GatewayConfig {
             }
         }
 
-        return new GatewayConfig(strat, rateCap, rateRefill, cbFail, cbCool, retries, parsedRoutes);
+        return new GatewayConfig(strat, rateCap, rateRefill, cbFail, cbCool, retries,
+                cacheEnabled, cacheTtlMs, kvDir, kvRespPort, parsedRoutes);
     }
 }

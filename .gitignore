@@ -1,6 +1,9 @@
 build/
-*.jar
+data/
+nanogate-data/
 *.class
+*.jar
+*.tar.gz
+*.zip
 .idea/
-.vscode/
-Thumbs.db
+*.iml

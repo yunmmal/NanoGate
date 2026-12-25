@@ -4,6 +4,7 @@ import com.yunmmal.nanogate.core.GatewayConfig;
 import com.yunmmal.nanogate.core.HealthChecker;
 import com.yunmmal.nanogate.core.LoadBalancer;
 import com.yunmmal.nanogate.core.TokenBucketRateLimiter;
+import com.yunmmal.nanogate.kv.storage.LsmEngine;
 
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
@@ -34,17 +35,23 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
- * High-concurrency HTTP/1.1 Reverse Proxy & API Gateway powered by Java 21 Virtual Threads.
- * Supports Smooth Weighted Round-Robin, Token Bucket Rate Limiting, 3-State Circuit Breaker,
- * Active Health Checks, Automatic Retry Failover, Zero-Downtime Config Hot-Reload,
- * and an embedded real-time dark Web Monitoring Dashboard at /_nanogate/.
+ * High-concurrency HTTP/1.1 Reverse Proxy & API Gateway powered by Java 21 Virtual Threads,
+ * natively fused with the embedded LogiKV LSM-Tree persistent storage engine for disk-backed
+ * HTTP response caching, TTL expiration, live cache invalidation, and shared Redis RESP2 access.
  */
 public final class HttpReverseProxyServer implements Closeable {
+    public static final String CACHE_KEY_PREFIX = "gw:cache:";
+
     private final ServerSocket serverSocket;
     private final AtomicReference<GatewayConfig> configRef = new AtomicReference<>();
     private final AtomicReference<TokenBucketRateLimiter> limiterRef = new AtomicReference<>();
     private final ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor();
     private final HealthChecker healthChecker;
+
+    // Embedded LogiKV LSM-Tree response cache (optional, shared with RespServer)
+    private volatile LsmEngine kvEngine;
+    private volatile long cacheTtlMs = 0;
+    private volatile int respPort = 0;
 
     private final AtomicLong totalRequests = new AtomicLong();
     private final AtomicLong status2xx = new AtomicLong();
@@ -52,6 +59,8 @@ public final class HttpReverseProxyServer implements Closeable {
     private final AtomicLong status5xx = new AtomicLong();
     private final AtomicLong retryCount = new AtomicLong();
     private final AtomicLong configReloads = new AtomicLong();
+    private final AtomicLong cacheHits = new AtomicLong();
+    private final AtomicLong cacheMisses = new AtomicLong();
 
     // Fixed circular latency ring (last 4096 requests) for real-time P50/P95/P99
     private final long[] latencyRingNanos = new long[4096];
@@ -72,13 +81,22 @@ public final class HttpReverseProxyServer implements Closeable {
         this.healthChecker = new HealthChecker(() -> configRef.get().allUpstreams(), "/health", 800, 2, 2);
     }
 
+    public void attachKvCache(LsmEngine engine, long ttlMs, int attachedRespPort) {
+        this.kvEngine = engine;
+        this.cacheTtlMs = Math.max(0, ttlMs);
+        this.respPort = Math.max(0, attachedRespPort);
+    }
+
     public int port() { return serverSocket.getLocalPort(); }
     public GatewayConfig currentConfig() { return configRef.get(); }
     public HealthChecker healthChecker() { return healthChecker; }
+    public LsmEngine kvEngine() { return kvEngine; }
     public long totalRequests() { return totalRequests.get(); }
     public long status429Count() { return status429.get(); }
     public long retryCount() { return retryCount.get(); }
     public long configReloads() { return configReloads.get(); }
+    public long cacheHits() { return cacheHits.get(); }
+    public long cacheMisses() { return cacheMisses.get(); }
 
     public void enableConfigHotReload(Path configFile, long pollIntervalMs) throws IOException {
         this.watchedConfigFile = configFile;
@@ -99,6 +117,9 @@ public final class HttpReverseProxyServer implements Closeable {
                 GatewayConfig next = GatewayConfig.parseFile(watchedConfigFile);
                 configRef.set(next);
                 limiterRef.set(new TokenBucketRateLimiter(next.rateCapacity, next.rateRefillPerSec));
+                if (this.kvEngine != null) {
+                    this.cacheTtlMs = next.cacheEnabled ? next.cacheTtlMs : 0;
+                }
                 lastConfigMtime = mtime;
                 configReloads.incrementAndGet();
                 return true;
@@ -157,6 +178,28 @@ public final class HttpReverseProxyServer implements Closeable {
                 out.flush();
                 return;
             }
+            if (req.target().startsWith("/_nanogate/cache/purge")) {
+                int purged = purgeGatewayCache();
+                String body = String.format(Locale.ROOT, "{\"purged\":%d}", purged);
+                writeHttpResponse(out, 200, "OK", "application/json; charset=utf-8", body.getBytes(StandardCharsets.UTF_8), null);
+                out.flush();
+                return;
+            }
+            if (req.target().startsWith("/_nanogate/kv/compact")) {
+                LsmEngine eng = this.kvEngine;
+                String body;
+                if (eng != null) {
+                    eng.compact();
+                    LsmEngine.EngineStats st = eng.stats();
+                    body = String.format(Locale.ROOT, "{\"compacted\":true,\"l0_sstables\":%d,\"l1_sstables\":%d,\"sst_bytes\":%d}",
+                            st.l0Count(), st.l1Count(), st.totalSstBytes());
+                } else {
+                    body = "{\"compacted\":false,\"reason\":\"kv_engine_not_attached\"}";
+                }
+                writeHttpResponse(out, 200, "OK", "application/json; charset=utf-8", body.getBytes(StandardCharsets.UTF_8), null);
+                out.flush();
+                return;
+            }
 
             long t0 = System.nanoTime();
             totalRequests.incrementAndGet();
@@ -175,7 +218,29 @@ public final class HttpReverseProxyServer implements Closeable {
                 return;
             }
 
-            // 2. Longest-prefix Route Match + Retry Failover Loop
+            // 2. Embedded LogiKV LSM-Tree Persistent HTTP Response Cache (for GET requests)
+            LsmEngine eng = this.kvEngine;
+            long ttl = this.cacheTtlMs;
+            boolean cacheEligible = eng != null && ttl > 0
+                    && "GET".equalsIgnoreCase(req.method())
+                    && !shouldBypassCache(req.headers());
+            byte[] cacheKey = cacheEligible ? (CACHE_KEY_PREFIX + req.target()).getBytes(StandardCharsets.UTF_8) : null;
+
+            if (cacheEligible) {
+                byte[] cachedResp = eng.get(cacheKey);
+                if (cachedResp != null) {
+                    long dt = System.nanoTime() - t0;
+                    cacheHits.incrementAndGet();
+                    status2xx.incrementAndGet();
+                    recordLatency(dt);
+                    out.write(injectProxyHeaders(cachedResp, "logikv-lsm-cache", dt / 1_000_000.0, "HIT"));
+                    out.flush();
+                    return;
+                }
+                cacheMisses.incrementAndGet();
+            }
+
+            // 3. Longest-prefix Route Match + Retry Failover Loop
             GatewayConfig cfg = configRef.get();
             GatewayConfig.RouteRule rule = cfg.matchRoute(req.target());
             if (rule == null) {
@@ -228,7 +293,15 @@ public final class HttpReverseProxyServer implements Closeable {
 
             if (upstreamReply != null) {
                 status2xx.incrementAndGet();
-                out.write(injectProxyHeaders(upstreamReply, succeededNode.id, totalDt / 1_000_000.0));
+                String cacheStatus = null;
+                if (cacheEligible && parseStatusCode(upstreamReply) == 200) {
+                    try {
+                        eng.put(cacheKey, upstreamReply, ttl);
+                        cacheStatus = "MISS";
+                    } catch (IOException ignored) {
+                    }
+                }
+                out.write(injectProxyHeaders(upstreamReply, succeededNode.id, totalDt / 1_000_000.0, cacheStatus));
                 out.flush();
             } else {
                 status5xx.incrementAndGet();
@@ -239,6 +312,24 @@ public final class HttpReverseProxyServer implements Closeable {
             }
         } catch (IOException ignored) {
         }
+    }
+
+    public int purgeGatewayCache() throws IOException {
+        LsmEngine eng = this.kvEngine;
+        if (eng == null) return 0;
+        Map<byte[], byte[]> entries = eng.scanPrefix(CACHE_KEY_PREFIX.getBytes(StandardCharsets.UTF_8), 10000);
+        int count = 0;
+        for (byte[] k : entries.keySet()) {
+            eng.delete(k);
+            count++;
+        }
+        return count;
+    }
+
+    private static boolean shouldBypassCache(Map<String, String> headers) {
+        String cc = headers.getOrDefault("cache-control", "").toLowerCase(Locale.ROOT);
+        if (cc.contains("no-cache") || cc.contains("no-store")) return true;
+        return "1".equals(headers.get("x-nanogate-bypass-cache"));
     }
 
     private byte[] forwardToUpstream(LoadBalancer.UpstreamNode node, ParsedHttpRequest req, String clientIp) throws IOException {
@@ -273,13 +364,17 @@ public final class HttpReverseProxyServer implements Closeable {
         }
     }
 
-    private static byte[] injectProxyHeaders(byte[] rawResp, String upstreamId, double latencyMs) {
+    private static byte[] injectProxyHeaders(byte[] rawResp, String upstreamId, double latencyMs, String cacheStatus) {
         String s = new String(rawResp, StandardCharsets.ISO_8859_1);
         int idx = s.indexOf("\r\n");
         if (idx < 0) return rawResp;
-        String extra = String.format(Locale.ROOT, "\r\nX-NanoGate-Upstream: %s\r\nX-NanoGate-Latency-Ms: %.2f", upstreamId, latencyMs);
+        StringBuilder extra = new StringBuilder(96);
+        extra.append(String.format(Locale.ROOT, "\r\nX-NanoGate-Upstream: %s\r\nX-NanoGate-Latency-Ms: %.2f", upstreamId, latencyMs));
+        if (cacheStatus != null) {
+            extra.append("\r\nX-NanoGate-Cache: ").append(cacheStatus);
+        }
         byte[] head = s.substring(0, idx).getBytes(StandardCharsets.ISO_8859_1);
-        byte[] mid = extra.getBytes(StandardCharsets.ISO_8859_1);
+        byte[] mid = extra.toString().getBytes(StandardCharsets.ISO_8859_1);
         byte[] tail = Arrays.copyOfRange(rawResp, idx, rawResp.length);
         byte[] combined = new byte[head.length + mid.length + tail.length];
         System.arraycopy(head, 0, combined, 0, head.length);
@@ -388,14 +483,36 @@ public final class HttpReverseProxyServer implements Closeable {
         long uptimeSec = Math.max(1, (System.currentTimeMillis() - startedAtMs) / 1000);
         GatewayConfig cfg = configRef.get();
         TokenBucketRateLimiter lim = limiterRef.get();
-        StringBuilder sb = new StringBuilder(512);
+
+        long hits = cacheHits.get();
+        long misses = cacheMisses.get();
+        double hitRate = (hits + misses) > 0 ? (hits * 100.0 / (hits + misses)) : 0.0;
+
+        LsmEngine eng = this.kvEngine;
+        LsmEngine.EngineStats st = eng != null ? eng.stats() : null;
+
+        StringBuilder sb = new StringBuilder(1024);
         sb.append('{');
         sb.append(String.format(Locale.ROOT,
-                "\"uptime_sec\":%d,\"strategy\":\"%s\",\"total_requests\":%d,\"status_2xx\":%d,\"status_429\":%d,\"status_5xx\":%d,\"retries\":%d,\"config_reloads\":%d,\"p50_ms\":%.3f,\"p95_ms\":%.3f,\"p99_ms\":%.3f,\"rate_limit\":{\"capacity\":%.0f,\"refill_per_sec\":%.0f,\"rejected\":%d},\"upstreams\":[",
+                "\"uptime_sec\":%d,\"strategy\":\"%s\",\"total_requests\":%d,\"status_2xx\":%d,\"status_429\":%d,\"status_5xx\":%d,\"retries\":%d,\"config_reloads\":%d,\"p50_ms\":%.3f,\"p95_ms\":%.3f,\"p99_ms\":%.3f,\"rate_limit\":{\"capacity\":%.0f,\"refill_per_sec\":%.0f,\"rejected\":%d},",
                 uptimeSec, cfg.strategy, totalRequests.get(), status2xx.get(), status429.get(), status5xx.get(),
                 retryCount.get(), configReloads.get(), lat[0], lat[1], lat[2],
                 lim.capacity(), lim.refillPerSecond(), lim.rejectedCount()));
 
+        sb.append(String.format(Locale.ROOT,
+                "\"cache\":{\"enabled\":%s,\"ttl_ms\":%d,\"hits\":%d,\"misses\":%d,\"hit_rate_pct\":%.1f},",
+                (eng != null && cacheTtlMs > 0), cacheTtlMs, hits, misses, hitRate));
+
+        if (st != null) {
+            sb.append(String.format(Locale.ROOT,
+                    "\"kv_engine\":{\"attached\":true,\"resp_port\":%d,\"puts\":%d,\"gets\":%d,\"deletes\":%d,\"mem_entries\":%d,\"mem_bytes\":%d,\"l0_sstables\":%d,\"l1_sstables\":%d,\"sst_bytes\":%d,\"bloom_skips\":%d,\"compactions\":%d},",
+                    respPort, st.puts(), st.gets(), st.deletes(), st.memEntries(), st.memBytes(),
+                    st.l0Count(), st.l1Count(), st.totalSstBytes(), st.bloomSkips(), st.compactions()));
+        } else {
+            sb.append("\"kv_engine\":{\"attached\":false},");
+        }
+
+        sb.append("\"upstreams\":[");
         List<LoadBalancer.UpstreamNode> nodes = cfg.allUpstreams();
         for (int i = 0; i < nodes.size(); i++) {
             if (i > 0) sb.append(',');
@@ -410,11 +527,17 @@ public final class HttpReverseProxyServer implements Closeable {
     }
 
     private String buildPrometheusText() {
+        LsmEngine eng = this.kvEngine;
+        long bloomSkips = eng != null ? eng.stats().bloomSkips() : 0;
         return String.format(Locale.ROOT,
                 "# TYPE nanogate_requests_total counter\nnanogate_requests_total %d\n" +
                 "# TYPE nanogate_rate_limited_total counter\nnanogate_rate_limited_total %d\n" +
-                "# TYPE nanogate_retries_total counter\nnanogate_retries_total %d\n",
-                totalRequests.get(), status429.get(), retryCount.get());
+                "# TYPE nanogate_retries_total counter\nnanogate_retries_total %d\n" +
+                "# TYPE nanogate_cache_hits_total counter\nnanogate_cache_hits_total %d\n" +
+                "# TYPE nanogate_cache_misses_total counter\nnanogate_cache_misses_total %d\n" +
+                "# TYPE nanogate_kv_bloom_skips_total counter\nnanogate_kv_bloom_skips_total %d\n",
+                totalRequests.get(), status429.get(), retryCount.get(),
+                cacheHits.get(), cacheMisses.get(), bloomSkips);
     }
 
     @Override
@@ -430,38 +553,43 @@ public final class HttpReverseProxyServer implements Closeable {
 <!doctype html>
 <html lang="zh-CN">
 <head>
-<meta charset="utf-8"><title>NanoGate 实时流量监控大屏</title>
+<meta charset="utf-8"><title>NanoGate v2.0 网关 + LogiKV 实时监控大屏</title>
 <style>
   body{margin:0;font-family:'Segoe UI','Microsoft YaHei UI',sans-serif;background:#0b1120;color:#e2e8f0;padding:24px;}
   h1{margin:0 0 6px;font-size:22px;color:#38bdf8;}
-  .sub{color:#94a3b8;font-size:13px;margin-bottom:20px;}
-  .grid{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;margin-bottom:20px;}
-  .card{background:#111c33;border:1px solid #1e293b;border-radius:10px;padding:16px;}
+  .sub{color:#94a3b8;font-size:13px;margin-bottom:18px;}
+  .grid{display:grid;grid-template-columns:repeat(3,1fr);gap:14px;margin-bottom:18px;}
+  .card{background:#111c33;border:1px solid #1e293b;border-radius:10px;padding:15px;}
   .label{font-size:12px;color:#94a3b8;margin-bottom:6px;}
-  .val{font-size:26px;font-weight:700;color:#f8fafc;}
-  .val.green{color:#34d399;}.val.amber{color:#fbbf24;}.val.red{color:#fb7185;}
+  .val{font-size:24px;font-weight:700;color:#f8fafc;}
+  .small{font-size:12px;color:#94a3b8;margin-top:4px;}
+  .val.green{color:#34d399;}.val.amber{color:#fbbf24;}.val.cyan{color:#38bdf8;}
   table{width:100%;border-collapse:collapse;background:#111c33;border-radius:10px;overflow:hidden;border:1px solid #1e293b;}
   th,td{padding:11px 14px;text-align:left;border-bottom:1px solid #1e293b;font-size:13px;}
   th{background:#16233d;color:#94a3b8;}
   .pill{padding:3px 9px;border-radius:999px;font-size:12px;font-weight:600;}
   .up{background:#064e3b;color:#34d399;}.down{background:#7f1d1d;color:#fca5a5;}.half{background:#78350f;color:#fde68a;}
-  button{background:#2563eb;color:#fff;border:none;border-radius:6px;padding:8px 14px;cursor:pointer;font-weight:600;margin-right:8px;}
+  button{background:#2563eb;color:#fff;border:none;border-radius:6px;padding:8px 14px;cursor:pointer;font-weight:600;margin-right:8px;margin-bottom:6px;}
   button:hover{background:#1d4ed8;}
+  button.sec{background:#0f766e;}button.sec:hover{background:#115e59;}
+  button.warn{background:#b45309;}button.warn:hover{background:#92400e;}
 </style>
 </head>
 <body>
-  <h1>NanoGate — 高并发 API 网关实时监控面板</h1>
-  <div class="sub">Java 21 虚拟线程 · 平滑加权轮询 · 令牌桶限流 · 三态熔断器 · 主动健康检查</div>
-  <div style="margin-bottom:16px;">
-    <button onclick="burst(30)">模拟发送 30 次请求</button>
-    <button onclick="burst(250)">压力突发 250 次（触发限流演示）</button>
+  <h1>NanoGate v2.0 — 高并发 API 网关 × 内置 LogiKV LSM-Tree 缓存引擎</h1>
+  <div class="sub">Java 21 虚拟线程 · 平滑加权轮询 · 令牌桶限流 · 三态熔断器 · LSM-Tree 持久化响应缓存 · Redis RESP2 共享存储</div>
+  <div style="margin-bottom:14px;">
+    <button onclick="burst(20,false)">发送 20 请求（体验 LSM 缓存秒命中）</button>
+    <button onclick="burst(20,true)">发送 20 穿透请求（绕过缓存看负载均衡）</button>
+    <button class="warn" onclick="burst(250,false)">突发 250 次（触发限流演示）</button>
+    <button class="sec" onclick="purgeCache()">清空 LSM 响应缓存</button>
+    <button class="sec" onclick="compactKv()">触发 LSM Compaction</button>
     <span id="msg" style="color:#94a3b8;font-size:13px;margin-left:8px;"></span>
   </div>
   <div class="grid">
-    <div class="card"><div class="label">总请求数</div><div class="val" id="tot">0</div></div>
-    <div class="card"><div class="label">成功响应 (2xx)</div><div class="val green" id="ok">0</div></div>
-    <div class="card"><div class="label">令牌桶拦截 (429)</div><div class="val amber" id="r429">0</div></div>
-    <div class="card"><div class="label">P50 / P99 延迟 (ms)</div><div class="val" id="lat">0 / 0</div></div>
+    <div class="card"><div class="label">总请求数 / 2xx 成功</div><div class="val green" id="tot">0 / 0</div><div class="small" id="lat">P50: 0ms · P99: 0ms</div></div>
+    <div class="card"><div class="label">LogiKV 缓存命中率 (HIT / MISS)</div><div class="val cyan" id="cache">0.0%</div><div class="small" id="cacheSub">HIT=0 · MISS=0</div></div>
+    <div class="card"><div class="label">令牌桶拦截 (429)</div><div class="val amber" id="r429">0</div><div class="small" id="kvSub">LSM-Tree: 未挂载</div></div>
   </div>
   <table>
     <thead><tr><th>节点 ID</th><th>地址</th><th>权重</th><th>健康状态</th><th>熔断器</th><th>请求数</th><th>失败数</th><th>均耗时(ms)</th></tr></thead>
@@ -470,10 +598,14 @@ public final class HttpReverseProxyServer implements Closeable {
 <script>
 async function refresh(){
   const d = await (await fetch('/_nanogate/metrics')).json();
-  document.getElementById('tot').textContent = d.total_requests;
-  document.getElementById('ok').textContent = d.status_2xx;
+  document.getElementById('tot').textContent = d.total_requests + ' / ' + d.status_2xx;
+  document.getElementById('lat').textContent = 'P50: ' + d.p50_ms.toFixed(2) + 'ms · P99: ' + d.p99_ms.toFixed(2) + 'ms';
   document.getElementById('r429').textContent = d.status_429;
-  document.getElementById('lat').textContent = d.p50_ms.toFixed(2)+' / '+d.p99_ms.toFixed(2);
+  document.getElementById('cache').textContent = d.cache.enabled ? (d.cache.hit_rate_pct.toFixed(1) + '%') : 'OFF';
+  document.getElementById('cacheSub').textContent = 'HIT=' + d.cache.hits + ' · MISS=' + d.cache.misses + ' · TTL=' + (d.cache.ttl_ms/1000) + 's';
+  if (d.kv_engine && d.kv_engine.attached) {
+    document.getElementById('kvSub').textContent = 'LogiKV Mem=' + d.kv_engine.mem_entries + ' · L0=' + d.kv_engine.l0_sstables + ' · L1=' + d.kv_engine.l1_sstables + ' · BloomSkip=' + d.kv_engine.bloom_skips + (d.kv_engine.resp_port ? (' · RESP2 :' + d.kv_engine.resp_port) : '');
+  }
   document.getElementById('rows').innerHTML = d.upstreams.map(u => `
     <tr>
       <td><b>${u.id}</b></td><td>${u.addr}</td><td>${u.weight}</td>
@@ -482,11 +614,26 @@ async function refresh(){
       <td>${u.requests}</td><td>${u.failures}</td><td>${u.avg_ms.toFixed(2)}</td>
     </tr>`).join('');
 }
-async function burst(n){
+async function burst(n, bypass){
   document.getElementById('msg').textContent = '发送中...';
-  let ok=0, lim=0;
-  await Promise.all(Array.from({length:n}, ()=>fetch('/api/hello').then(r=>{if(r.status===200)ok++;if(r.status===429)lim++;})));
-  document.getElementById('msg').textContent = `完成：200 OK=${ok}，429 限流拦截=${lim}`;
+  let ok=0, lim=0, hit=0;
+  const hdrs = bypass ? {'X-NanoGate-Bypass-Cache':'1'} : {};
+  await Promise.all(Array.from({length:n}, ()=>fetch('/api/hello', {headers:hdrs}).then(r=>{
+    if(r.status===200)ok++;
+    if(r.status===429)lim++;
+    if(r.headers.get('X-NanoGate-Cache')==='HIT')hit++;
+  })));
+  document.getElementById('msg').textContent = `完成：200 OK=${ok}（其中 LSM 缓存命中=${hit}），429 限流=${lim}`;
+  refresh();
+}
+async function purgeCache(){
+  const r = await (await fetch('/_nanogate/cache/purge')).json();
+  document.getElementById('msg').textContent = '已清空 LSM 网关缓存条目：' + r.purged;
+  refresh();
+}
+async function compactKv(){
+  const r = await (await fetch('/_nanogate/kv/compact')).json();
+  document.getElementById('msg').textContent = 'LSM Compaction 完成：L1=' + r.l1_sstables + '，SST=' + r.sst_bytes + ' B';
   refresh();
 }
 setInterval(refresh, 1000); refresh();
