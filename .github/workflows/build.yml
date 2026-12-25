@@ -11,7 +11,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
         with: { distribution: 'temurin', java-version: '21' }
-      - name: Compile, test (38 tests: Gateway + LogiKV + Fusion) & benchmark
+      - name: "Compile, test (38 tests) and benchmark"
         run: |
           mkdir -p build/classes build/test-classes
           javac -encoding UTF-8 --release 21 -d build/classes $(find src -name '*.java')
