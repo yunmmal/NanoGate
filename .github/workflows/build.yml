@@ -1,0 +1,26 @@
+name: Build, Test & Release NanoGate
+on:
+  push: { branches: [ main ], tags: [ 'v*' ] }
+  pull_request: { branches: [ main ] }
+  workflow_dispatch:
+permissions: { contents: write }
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: 'temurin', java-version: '21' }
+      - name: Compile, test (14 tests) & benchmark
+        run: |
+          mkdir -p build/classes build/test-classes
+          javac -encoding UTF-8 --release 21 -d build/classes $(find src -name '*.java')
+          jar --create --file nanogate.jar --main-class com.yunmmal.nanogate.Main -C build/classes .
+          javac -encoding UTF-8 --release 21 -cp build/classes -d build/test-classes $(find tests -name '*.java')
+          java -cp build/classes:build/test-classes com.yunmmal.nanogate.tests.NanoGateTests
+          java -jar nanogate.jar benchmark --requests 2000 --concurrency 16
+      - uses: actions/upload-artifact@v4
+        with: { name: nanogate-jar, path: nanogate.jar }
+      - if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with: { files: nanogate.jar, generate_release_notes: true }
